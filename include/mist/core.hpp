@@ -2,7 +2,9 @@
 
 #include <concepts>
 #include <cstddef>
+#include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -465,6 +467,15 @@ __global__ void map_kernel(index_space_t<S> space, MapF map, T* d_output) {
         d_output[n] = map(ndindex(space, n));
     }
 }
+
+// A CUDA call that failed stops the run with its name. A failure left unread stays pending on the thread, and the
+// next library call that looks at the error state (CUB does) gives up without saying so.
+inline void cuda_check(cudaError_t e, const char* where) {
+    if (e == cudaSuccess) return;
+    std::fprintf(stderr, "mist: CUDA error %s (%s) at %s\n", cudaGetErrorName(e), cudaGetErrorString(e), where);
+    std::fflush(stderr);
+    throw std::runtime_error(std::string("mist: CUDA error at ") + where + ": " + cudaGetErrorName(e));
+}
 #endif
 
 template<std::size_t S, typename F>
@@ -489,9 +500,13 @@ void for_each(const index_space_t<S>& space, F&& func, exec e) {
         }
         case exec::gpu: {
             #ifdef __CUDACC__
+            // An empty space is no launch: zero blocks is cudaErrorInvalidConfiguration, which nothing here would
+            // read, and it would stay pending (the cpu and omp loops above run zero times).
+            if (size(space) == 0) break;
             int blockSize = 256;
             int numBlocks = (size(space) + blockSize - 1) / blockSize;
             for_each_kernel<<<numBlocks, blockSize>>>(space, func);
+            cuda_check(cudaGetLastError(), "for_each: kernel launch");
             #else
             throw std::runtime_error("unsupported exec::gpu");
             #endif
@@ -548,40 +563,45 @@ T map_reduce(const index_space_t<S>& space, T init, MapF&& map, ReduceF&& reduce
             #ifdef __CUDACC__
             // Step 1: Map indices to values in device memory
             std::size_t n = size(space);
-            T* d_mapped;
-            cudaMalloc(&d_mapped, n * sizeof(T));
+            if (n == 0) return init;   // as the cpu and omp paths; zero blocks is not a launch
+            // CUB reads the thread's error state: with an error pending from an earlier call it returns early
+            // and d_result below is never written. Every step is checked; none may fail silently.
+            cuda_check(cudaGetLastError(), "map_reduce: an error was pending on entry");
+            T* d_mapped = nullptr;
+            cuda_check(cudaMalloc(&d_mapped, n * sizeof(T)), "map_reduce: cudaMalloc of the mapped values");
 
             // Launch map kernel
             int blockSize = 256;
             int numBlocks = (n + blockSize - 1) / blockSize;
             map_kernel<<<numBlocks, blockSize>>>(space, map, d_mapped);
-            cudaDeviceSynchronize();
+            cuda_check(cudaGetLastError(), "map_reduce: kernel launch");
+            cuda_check(cudaDeviceSynchronize(), "map_reduce: map kernel");
 
             // Step 2: Use CUB to reduce the mapped values
-            T* d_result;
-            cudaMalloc(&d_result, sizeof(T));
+            T* d_result = nullptr;
+            cuda_check(cudaMalloc(&d_result, sizeof(T)), "map_reduce: cudaMalloc of the result");
 
             void* d_temp_storage = nullptr;
             std::size_t temp_storage_bytes = 0;
 
             // Determine temporary storage requirements
-            cub::DeviceReduce::Reduce(
+            cuda_check(cub::DeviceReduce::Reduce(
                 d_temp_storage, temp_storage_bytes,
                 d_mapped, d_result, n, reduce_op, init
-            );
+            ), "map_reduce: CUB reduce (storage size)");
 
             // Allocate temporary storage
-            cudaMalloc(&d_temp_storage, temp_storage_bytes);
+            cuda_check(cudaMalloc(&d_temp_storage, temp_storage_bytes), "map_reduce: cudaMalloc of the temporary storage");
 
             // Run reduction
-            cub::DeviceReduce::Reduce(
+            cuda_check(cub::DeviceReduce::Reduce(
                 d_temp_storage, temp_storage_bytes,
                 d_mapped, d_result, n, reduce_op, init
-            );
+            ), "map_reduce: CUB reduce");
 
             // Copy result to host
             T result;
-            cudaMemcpy(&result, d_result, sizeof(T), cudaMemcpyDeviceToHost);
+            cuda_check(cudaMemcpy(&result, d_result, sizeof(T), cudaMemcpyDeviceToHost), "map_reduce: copy of the result");
 
             // Cleanup
             cudaFree(d_mapped);
